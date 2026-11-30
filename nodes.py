@@ -402,6 +402,8 @@ class H3FaceTrackCrop:
                     "tooltip": "Head centre as a multiple of face height below the top of the "
                                "person box. 0.5 puts it half a face-height down, which is about "
                                "right for a head seen from behind."}),
+                "skip_if_no_face": ("BOOLEAN", {"default": False,
+                    "tooltip": "If the entire clip has no detected face, let H3 Face Stitch pass through the source frames."}),
             },
         }
 
@@ -420,7 +422,8 @@ class H3FaceTrackCrop:
     def run(self, images, detector, confidence, crop_factor, canvas_width, canvas_height,
             canvas_mode, smooth_window, size_smooth_window, smooth_method, size_mode,
             select="largest", fallback_detector="none", fallback_head_frac=0.5,
-            identity_reference=None, identity_threshold=0.28, identity_track=True):
+            identity_reference=None, identity_threshold=0.28, identity_track=True,
+            skip_if_no_face=False):
         model = _load_detector(detector)
         B, H, W, _ = images.shape
 
@@ -527,6 +530,16 @@ class H3FaceTrackCrop:
 
         found = int(valid.sum())
         if found == 0:
+            if skip_if_no_face:
+                transform = {
+                    "face_refine": "skipped_no_face",
+                    "boxes": [],
+                    "frames": B,
+                    "canvas": (canvas_width, canvas_height),
+                    "src_size": (W, H),
+                }
+                return (images[:0], transform, images, "No face detected; skipping refinement.",
+                        canvas_width, canvas_height)
             raise ValueError(
                 "No face detected in any frame. Lower `confidence`, or this clip has no "
                 "usable face and should be skipped."
@@ -723,6 +736,8 @@ class H3FaceTrackCrop:
         # which is exactly the information needed to tell whether identity matching did
         # any work on a crowd scene.
         print("[H3FaceRefine] " + report.replace("\n", "\n[H3FaceRefine] "))
+        if skip_if_no_face:
+            transform["face_refine"] = "applied"
         return (crops, transform, preview, report, int(canvas_width), int(canvas_height))
 
 
@@ -745,7 +760,7 @@ class H3FaceStitch:
         return {
             "required": {
                 "base_images": ("IMAGE",),
-                "refined_crops": ("IMAGE",),
+                "refined_crops": ("IMAGE", {"lazy": True}),
                 "transform": ("H3FACEXFORM",),
                 "paste_region": (["face_only", "face_ellipse", "full_crop"],
                     {"default": "face_only",
@@ -810,9 +825,17 @@ class H3FaceStitch:
     CATEGORY = "MiniMax H3/Face Refine"
     DESCRIPTION = "Composite H3-refined face crops back into the source frames."
 
+    def check_lazy_status(self, transform, refined_crops=None, **kwargs):
+        if transform.get("face_refine") == "skipped_no_face":
+            return []
+        return ["refined_crops"] if refined_crops is None else []
+
     def run(self, base_images, refined_crops, transform, paste_region, mask_dilation, feather,
             colour_match, blend, undetected_frames="fade_out", masks=None,
             feather_scales_with_crop=False):
+        face_refine = transform.get("face_refine")
+        if face_refine == "skipped_no_face":
+            return {"ui": {"face_refine": [face_refine]}, "result": (base_images,)}
         boxes = transform["boxes"]
         if undetected_frames == "composite_anyway":
             weights = None
@@ -932,6 +955,8 @@ class H3FaceStitch:
 
             out[c0:c1] = ((1.0 - mm_) * base + mm_ * patch).to(out.device, dt)
 
+        if face_refine == "applied":
+            return {"ui": {"face_refine": [face_refine]}, "result": (out,)}
         return (out,)
 
 # ----------------------------------------------------------------------------
